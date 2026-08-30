@@ -130,6 +130,12 @@ class HomGarMQTTClient:
         self._client = None
         self._connected = False
         self._client_lock = threading.Lock()
+        self._session_lock = threading.Lock()
+        # Bumped whenever a session is established or torn down. Reconnect loops
+        # capture the value they were started under and stand down as soon as it
+        # moves, so a superseded loop cannot dial the broker underneath the
+        # session that replaced it.
+        self._session_generation = 0
         self._shutdown_requested = False
         self._reconnect_thread = None
         self._log_rate_state: dict[str, tuple[float, int]] = {}
@@ -174,9 +180,48 @@ class HomGarMQTTClient:
             return True
         return False
 
+    def _begin_session(self) -> int:
+        """Retire every in-flight reconnect loop and return the new generation.
+
+        Reconnect loops sleep for minutes between attempts, so asking them to
+        stop is not enough — they have to notice. Comparing the generation a
+        loop was started under against the current one lets a renewal or a
+        shutdown retire it immediately, instead of having it wake up later and
+        connect on top of whatever session replaced it.
+        """
+        with self._session_lock:
+            self._session_generation += 1
+            return self._session_generation
+
+    def _session_is_current(self, generation: int) -> bool:
+        return generation == self._session_generation and not self._shutdown_requested
+
+    def _stop_client(self) -> None:
+        """Tear down the live paho client, if any.
+
+        ``loop_start()`` runs paho's own ``loop_forever``, which reconnects by
+        itself after a drop. An attempt we have already given up on must be
+        stopped explicitly or that hidden loop keeps dialling the broker in
+        parallel with ``_reconnect_loop`` — two engines competing for the single
+        connection the broker allows us.
+        """
+        with self._client_lock:
+            client, self._client = self._client, None
+        if client is None:
+            return
+        try:
+            client.loop_stop()
+        except Exception:
+            _LOGGER.debug("HomGar MQTT loop_stop failed", exc_info=True)
+        try:
+            client.disconnect()
+        except Exception:
+            _LOGGER.debug("HomGar MQTT disconnect failed", exc_info=True)
+
     def connect(self) -> bool:
         """Connect to MQTT broker."""
         try:
+            self._begin_session()
             self._shutdown_requested = False
             self._connection_attempts += 1
             self._connect_client()
@@ -184,22 +229,14 @@ class HomGarMQTTClient:
         except Exception as e:
             _LOGGER.error("HomGar MQTT%s connect error: %s", self._label(), e, exc_info=True)
             return False
-    
+
     def disconnect(self):
         """Disconnect from MQTT broker."""
         _LOGGER.info("HomGar MQTT%s disconnect requested", self._label())
         self._shutdown_requested = True
-        with self._client_lock:
-            if self._client:
-                try:
-                    self._client.loop_stop()
-                except Exception:
-                    _LOGGER.debug("HomGar MQTT loop_stop failed during disconnect", exc_info=True)
-                try:
-                    self._client.disconnect()
-                except Exception:
-                    _LOGGER.debug("HomGar MQTT disconnect failed during shutdown", exc_info=True)
-    
+        self._begin_session()
+        self._stop_client()
+
     def _build_client(self):
         """Build MQTT client instance with fresh timestamp credentials."""
         # Regenerate auth on every connect — securemode=2 timestamp must be fresh
@@ -216,22 +253,15 @@ class HomGarMQTTClient:
     def _connect_client(self) -> None:
         """Connect MQTT client to broker."""
         self._connected = False
+        self._stop_client()
         with self._client_lock:
-            if self._client:
-                try:
-                    self._client.loop_stop()
-                except Exception:
-                    _LOGGER.debug("HomGar MQTT loop_stop failed before reconnect", exc_info=True)
-                try:
-                    self._client.disconnect()
-                except Exception:
-                    _LOGGER.debug("HomGar MQTT disconnect failed before reconnect", exc_info=True)
-            
-            self._client = self._build_client()
-            _LOGGER.info("HomGar MQTT%s connecting to %s:%d", self._label(), self._mqtt_host, self._mqtt_port)
-            self._client.connect(self._mqtt_host, self._mqtt_port, 60)
-            self._client.loop_start()
-    
+            client = self._client = self._build_client()
+        # Dial outside the lock: connect() blocks on the network, and holding
+        # the lock across it stalls any concurrent teardown for the full timeout.
+        _LOGGER.info("HomGar MQTT%s connecting to %s:%d", self._label(), self._mqtt_host, self._mqtt_port)
+        client.connect(self._mqtt_host, self._mqtt_port, 60)
+        client.loop_start()
+
     def _wait_for_connection(self, log_timeout: bool = True) -> bool:
         """Wait for MQTT connection to establish."""
         for i in range(20):
@@ -244,8 +274,21 @@ class HomGarMQTTClient:
             _LOGGER.error("HomGar MQTT%s connection timeout after 10 seconds", self._label())
         return False
     
+    def _is_live_client(self, client) -> bool:
+        """Whether an event came from the client we currently consider ours.
+
+        A retired paho client keeps its callbacks and can still emit connect,
+        disconnect and message events while it winds down. Acting on those
+        events let a superseded client flip _connected, start reconnect threads
+        and log drops on behalf of a session it no longer belongs to.
+        """
+        return client is self._client
+
     def _on_connect(self, client, userdata, flags, rc):
         """Handle MQTT connection event."""
+        if not self._is_live_client(client):
+            _LOGGER.debug("HomGar MQTT%s ignoring connect from a retired client (rc=%s)", self._label(), rc)
+            return
         if rc == 0:
             self._connected = True
             self._last_connect_time = time.time()
@@ -257,6 +300,12 @@ class HomGarMQTTClient:
     
     def _on_disconnect(self, client, userdata, rc):
         """Handle MQTT disconnection event."""
+        if not self._is_live_client(client):
+            # Routine: this is how a client we retired signs off. It used to be
+            # logged as an unexpected drop, which is where the stray "rc=0 -
+            # will attempt reconnect" lines came from.
+            _LOGGER.debug("HomGar MQTT%s retired client finished disconnecting (rc=%s)", self._label(), rc)
+            return
         self._connected = False
         if self._shutdown_requested:
             _LOGGER.info("HomGar MQTT%s disconnected cleanly (shutdown requested)", self._label())
@@ -284,16 +333,19 @@ class HomGarMQTTClient:
         if self._reconnect_thread and self._reconnect_thread.is_alive():
             _LOGGER.debug("HomGar MQTT reconnect thread already running")
             return
-        
+
         _LOGGER.info("HomGar MQTT%s starting reconnect thread", self._label())
-        self._reconnect_thread = threading.Thread(target=self._reconnect_loop, daemon=True)
+        generation = self._session_generation
+        self._reconnect_thread = threading.Thread(
+            target=self._reconnect_loop, args=(generation,), daemon=True
+        )
         self._reconnect_thread.start()
-    
-    def _reconnect_loop(self):
-        """Background reconnection loop."""
+
+    def _reconnect_loop(self, generation: int):
+        """Background reconnection loop for one session generation."""
         for attempt in range(1, 6):
-            if self._shutdown_requested:
-                _LOGGER.info("HomGar MQTT reconnect cancelled (shutdown requested)")
+            if not self._session_is_current(generation):
+                _LOGGER.debug("HomGar MQTT%s reconnect cancelled (session superseded)", self._label())
                 return
 
             delay = min(30 * (2 ** (attempt - 1)), 300)
@@ -306,13 +358,25 @@ class HomGarMQTTClient:
                 )
             time.sleep(delay)
 
+            # Re-check after the sleep. A renewal or an unload during those
+            # minutes has already stood up (or torn down) a session, and
+            # connecting now would evict it.
+            if not self._session_is_current(generation):
+                _LOGGER.debug("HomGar MQTT%s reconnect cancelled after backoff (session superseded)", self._label())
+                return
+
             try:
                 self._connect_client()
                 if self._wait_for_connection(log_timeout=False):
                     _LOGGER.info("HomGar MQTT%s reconnected successfully on attempt %d", self._label(), attempt)
                     return
+                # Close the attempt we just gave up on. Left running, its paho
+                # loop keeps reconnecting on its own, so the next attempt would
+                # be racing a client we thought we had abandoned.
+                self._stop_client()
                 raise RuntimeError("MQTT reconnect timed out")
             except Exception as e:
+                self._stop_client()
                 if attempt < 5:
                     if self._allow_limited_log("reconnect_failure"):
                         _LOGGER.warning(
@@ -324,9 +388,12 @@ class HomGarMQTTClient:
                 else:
                     _LOGGER.error("HomGar MQTT%s reconnect attempt %d failed: %s", self._label(), attempt, e)
         _LOGGER.error("HomGar MQTT%s reconnect exhausted after 5 attempts", self._label())
-    
+
     def _on_message(self, client, userdata, msg):
         """Handle incoming MQTT message."""
+        if not self._is_live_client(client):
+            _LOGGER.debug("HomGar MQTT%s dropping message from a retired client", self._label())
+            return
         try:
             self._messages_received += 1
             self._last_message_time = time.time()

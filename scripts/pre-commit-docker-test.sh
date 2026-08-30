@@ -459,6 +459,16 @@ else
     exit 1
 fi
 
+# ── Test: one paho client, one reconnect loop ─────────────────────────────
+echo "🧪 Running MQTT reconnect lifecycle tests..."
+docker cp tests/run_mqtt_reconnect_lifecycle_tests.py ha-test:/tmp/tests/run_mqtt_reconnect_lifecycle_tests.py > /dev/null
+if docker exec ha-test python3 /tmp/tests/run_mqtt_reconnect_lifecycle_tests.py; then
+    echo "✅ MQTT reconnect lifecycle tests passed"
+else
+    echo "❌ ERROR: MQTT reconnect lifecycle tests failed"
+    exit 1
+fi
+
 # ── Test: opt-in telemetry (v3.0.44) ──────────────────────────────────────
 for suite in run_telemetry_payload_tests run_telemetry_send_tests run_telemetry_optin_tests run_telemetry_options_flow_tests run_coordinator_telemetry_tests; do
     echo "🧪 Running ${suite}..."
