@@ -33,11 +33,44 @@ _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[str] = ["sensor", "binary_sensor", "valve", "switch", "number"]
 _MQTT_RENEWAL_BACKOFF_SECONDS = (30, 60, 300, 900)
+_MQTT_RENEWAL_UNSUB_KEY = "_mqtt_renewal_unsub"
 
 
 def _select_mqtt_subscription_hid(hubs: list[dict], hids: list) -> int | str | None:
     """Prefer a selected home that actually has a hub for MQTT subscription."""
     return next((hub.get("hid") for hub in hubs if hub.get("hid")), hids[0] if hids else None)
+
+
+def _cancel_mqtt_renewal(entry_data: dict) -> None:
+    """Cancel the pending MQTT renewal timer, if one is armed."""
+    unsub = entry_data.pop(_MQTT_RENEWAL_UNSUB_KEY, None)
+    if unsub is not None:
+        unsub()
+
+
+def _schedule_mqtt_renewal(
+    hass: HomeAssistant, entry: ConfigEntry, delay: float, action
+) -> None:
+    """Arm the single MQTT renewal timer for this entry, replacing any previous one.
+
+    There must only ever be one renewal in flight. Timers were previously armed
+    with a bare ``hass.loop.call_later``, which returns no handle: nothing could
+    cancel them, so a retry that overlapped a scheduled renewal left two chains
+    running, each spawning its own successor, and each renewal invalidates the
+    other's freshly issued credentials. They also outlived the config entry and
+    fired against unloaded data.
+    """
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if entry_data is None:
+        # The entry was unloaded while a renewal was in flight. Arming anyway
+        # would recreate its hass.data slot and leave a timer nothing owns or
+        # can cancel — exactly the leak this scheduler exists to prevent.
+        _LOGGER.debug(
+            "HomGar [%s]: entry is unloaded, not arming an MQTT renewal", entry.title
+        )
+        return
+    _cancel_mqtt_renewal(entry_data)
+    entry_data[_MQTT_RENEWAL_UNSUB_KEY] = async_call_later(hass, delay, action)
 
 
 def _schedule_mqtt_renewal_retry(
@@ -63,10 +96,10 @@ def _schedule_mqtt_renewal_retry(
         retry_count + 1,
     )
 
-    async def _retry_renewal(hass=hass, entry=entry):
+    async def _retry_renewal(_now, hass=hass, entry=entry):
         await _async_renew_mqtt_subscription(hass, entry)
 
-    hass.loop.call_later(retry_in, lambda: hass.async_create_task(_retry_renewal()))
+    _schedule_mqtt_renewal(hass, entry, retry_in, _retry_renewal)
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
@@ -155,12 +188,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     await async_migrate_unique_ids(hass, entry, coordinator)
 
-    # Prepare entry data storage early so we can track state during setup
+    # Prepare entry data storage early so we can track state during setup.
+    # Published to hass.data immediately: _schedule_mqtt_renewal stores its timer
+    # handle there, and a later assignment would replace the dict and lose it.
     hass.data.setdefault(DOMAIN, {})
-    entry_data = hass.data[DOMAIN].get(entry.entry_id, {})
-    # Check if renewal was already scheduled by a previous setup (shouldn't happen, but safety check)
-    already_scheduled = entry_data.get("_mqtt_renewal_scheduled", False)
-    entry_data = {"_mqtt_renewal_scheduled": already_scheduled}  # Fresh dict, preserve flag
+    entry_data: dict = {}
+    hass.data[DOMAIN][entry.entry_id] = entry_data
 
     # Initialize MQTT client object (connect happens below after hass.data is set)
     mqtt_client = None
@@ -211,15 +244,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             expire_ts - now,
                             renew_in,
                         )
-                        # Prevent duplicate renewal schedules on reload
-                        if entry_data.get("_mqtt_renewal_scheduled"):
-                            _LOGGER.info("HomGar [%s]: MQTT renewal already scheduled, skipping duplicate", entry.title)
-                        else:
-                            entry_data["_mqtt_renewal_scheduled"] = True
-                            async def _renew_subscription(hass=hass, entry=entry):
-                                _LOGGER.info("HomGar [%s]: Renewing MQTT subscription (pre-expire renewal)", entry.title)
-                                await _async_renew_mqtt_subscription(hass, entry)
-                            hass.loop.call_later(renew_in, lambda: hass.async_create_task(_renew_subscription()))
+                        async def _renew_subscription(_now, hass=hass, entry=entry):
+                            _LOGGER.info("HomGar [%s]: Renewing MQTT subscription (pre-expire renewal)", entry.title)
+                            await _async_renew_mqtt_subscription(hass, entry)
+                        _schedule_mqtt_renewal(hass, entry, renew_in, _renew_subscription)
                     except Exception as renew_e:
                         _LOGGER.warning("HomGar [%s]: Failed to schedule MQTT renewal: %s", entry.title, renew_e)
 
@@ -269,8 +297,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry_data["client"] = client
     entry_data["coordinator"] = coordinator
     entry_data["mqtt_client"] = mqtt_client
-    hass.data.setdefault(DOMAIN, {})
-    hass.data[DOMAIN][entry.entry_id] = entry_data
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
     # Connect MQTT after hass.data is set
@@ -437,11 +463,6 @@ async def _async_renew_mqtt_subscription(hass: HomeAssistant, entry: ConfigEntry
         device_name = sub_creds["deviceName"]
         device_secret = sub_creds["deviceSecret"]
         
-        # Disconnect old client
-        if old_mqtt_client:
-            _LOGGER.info("HomGar [%s]: MQTT renewal - disconnecting old client", entry.title)
-            await hass.async_add_executor_job(old_mqtt_client.disconnect)
-        
         # Create new MQTT client with fresh credentials
         def on_mqtt_message(data: dict):
             """Handle MQTT message safely from paho's background thread."""
@@ -459,14 +480,23 @@ async def _async_renew_mqtt_subscription(hass: HomeAssistant, entry: ConfigEntry
             entry_title=entry.title,
         )
         
-        # Connect new client
+        # Connect the replacement *before* tearing down the old client. Doing it
+        # the other way round meant a failed connect left the entry with no MQTT
+        # client at all, so real-time updates stopped for the whole backoff window
+        # even though the old credentials were still valid.
         _LOGGER.info("HomGar [%s]: MQTT renewal - connecting new client", entry.title)
         connected = await hass.async_add_executor_job(new_mqtt_client.connect)
         if not connected:
             _LOGGER.error("HomGar [%s]: MQTT renewal - failed to connect new client", entry.title)
+            # Do not leak the half-open client; the old one keeps serving updates.
+            await hass.async_add_executor_job(new_mqtt_client.disconnect)
             _schedule_mqtt_renewal_retry(hass, entry, entry_data, "new client failed to connect")
             return False
-            
+
+        if old_mqtt_client:
+            _LOGGER.info("HomGar [%s]: MQTT renewal - disconnecting old client", entry.title)
+            await hass.async_add_executor_job(old_mqtt_client.disconnect)
+
         # Update hass.data with new client
         entry_data["mqtt_client"] = new_mqtt_client
         entry_data["_mqtt_renewal_retry_count"] = 0
@@ -486,9 +516,9 @@ async def _async_renew_mqtt_subscription(hass: HomeAssistant, entry: ConfigEntry
                     entry.title, renew_in
                 )
                 
-                async def _schedule_next_renewal(hass=hass, entry=entry):
+                async def _schedule_next_renewal(_now, hass=hass, entry=entry):
                     await _async_renew_mqtt_subscription(hass, entry)
-                hass.loop.call_later(renew_in, lambda: hass.async_create_task(_schedule_next_renewal()))
+                _schedule_mqtt_renewal(hass, entry, renew_in, _schedule_next_renewal)
             except Exception as sched_e:
                 _LOGGER.warning("HomGar [%s]: MQTT renewal - failed to schedule next renewal: %s", entry.title, sched_e)
         
@@ -512,6 +542,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         # Disconnect MQTT client if present
         entry_data = hass.data[DOMAIN].get(entry.entry_id, {})
+        # Drop the renewal timer first: it would otherwise fire against the
+        # entry data popped below and start a fresh chain on a dead entry.
+        _cancel_mqtt_renewal(entry_data)
         mqtt_client = entry_data.get("mqtt_client")
         if mqtt_client:
             _LOGGER.info("HomGar [%s]: Disconnecting MQTT client", entry.title)

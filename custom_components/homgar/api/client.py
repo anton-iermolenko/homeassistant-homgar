@@ -745,19 +745,29 @@ class HomGarClient:
             add_hid(hub.get("hid"))
         add_hid(hid)
 
-        payload = {
-            "hid": str(hid),
-            "hidList": selected_hids,
-            "subscribe": subscribe_list,
-            "unsubscribe": [],
-            "userInfo": {
-                "deviceName": self._mqtt_credentials.get("device_name", ""),
-                "deviceType": 1,
-                "notice": 0,
-                "productKey": self._mqtt_credentials.get("product_key", ""),
-                "pushId": _uuid.uuid4().hex,
-            },
-        }
+        def build_payload() -> dict:
+            """Build the request body from the credentials current *right now*.
+
+            userInfo identifies the app session being subscribed, and login()
+            replaces _mqtt_credentials wholesale. Capturing the body once and
+            reusing it for the retry below would resubscribe under the identity
+            that was just invalidated, so the payload is rebuilt per attempt.
+            """
+            return {
+                "hid": str(hid),
+                "hidList": selected_hids,
+                "subscribe": subscribe_list,
+                "unsubscribe": [],
+                "userInfo": {
+                    "deviceName": self._mqtt_credentials.get("device_name", ""),
+                    "deviceType": 1,
+                    "notice": 0,
+                    "productKey": self._mqtt_credentials.get("product_key", ""),
+                    "pushId": _uuid.uuid4().hex,
+                },
+            }
+
+        payload = build_payload()
         _LOGGER.debug("API call: subscribe_status URL=%s payload=%s", url, payload)
         used_token = self._token
         data = await self._request_json(
@@ -770,7 +780,8 @@ class HomGarClient:
         if data.get("code") in (1001, 1004):
             await self._reauth(trigger="subscribeStatus", code=data.get("code"), rejected_token=used_token)
             data = await self._request_json(
-                "post", url, what="subscribeStatus", headers=self._auth_headers(), json=payload
+                "post", url, what="subscribeStatus", headers=self._auth_headers(),
+                json=build_payload(),
             )
             _LOGGER.debug("API response (after reauth): subscribe_status data=%s", data)
         if data.get("code") != 0:

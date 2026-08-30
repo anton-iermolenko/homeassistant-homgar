@@ -14,6 +14,7 @@ import sys
 sys.path.insert(0, "/config")
 
 from custom_components.homgar.coordinator import (  # noqa: E402
+    _hubs_missing_status,
     _status_on_fetch_failure,
     _MAX_STALE_STATUS_POLLS,
 )
@@ -70,6 +71,39 @@ check(
 )
 
 check("cap is a sane bounded number of polls (2-30)", 2 <= MAX <= 30, f"MAX={MAX}")
+
+# A multipleDeviceStatus batch is not guaranteed to answer for every requested
+# device, and a partial answer is still a success — so the hubs it skipped never
+# reached the individual-call fallback above and were blanked for the cycle,
+# with none of the retention protection. They must be identified and re-fetched.
+HUBS = [{"mid": 1}, {"mid": 2}, {"mid": 3}]
+
+check(
+    "a fully answered batch leaves nothing to re-fetch",
+    _hubs_missing_status(HUBS, {1: {}, 2: {}, 3: {}}) == [],
+    f"got {_hubs_missing_status(HUBS, {1: {}, 2: {}, 3: {}})!r}",
+)
+check(
+    "hubs omitted from the batch are reported",
+    _hubs_missing_status(HUBS, {1: {}}) == [{"mid": 2}, {"mid": 3}],
+    f"got {_hubs_missing_status(HUBS, {1: {}})!r}",
+)
+check(
+    "an empty batch reports every hub",
+    _hubs_missing_status(HUBS, {}) == HUBS,
+    f"got {_hubs_missing_status(HUBS, {})!r}",
+)
+# mid arrives as an int in the request device list but can come back as a str in
+# the response; comparing them raw would re-fetch every hub on every poll.
+check(
+    "a str mid in the response matches an int mid on the hub",
+    _hubs_missing_status(HUBS, {"1": {}, "2": {}, "3": {}}) == [],
+    f"got {_hubs_missing_status(HUBS, {'1': {}, '2': {}, '3': {}})!r}",
+)
+check(
+    "no hubs means nothing to re-fetch",
+    _hubs_missing_status([], {}) == [],
+)
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

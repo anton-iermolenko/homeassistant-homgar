@@ -136,6 +136,20 @@ def _status_on_fetch_failure(
     return {"subDeviceStatus": []}
 
 
+def _hubs_missing_status(hubs: list[dict], status_by_mid: dict) -> list[dict]:
+    """Return the hubs that a batch status response did not answer for.
+
+    multipleDeviceStatus is not guaranteed to return a row per requested device
+    — the cloud answers for the ones it has. A partially answered batch is a
+    success as far as the caller is concerned, so the missing hubs never reached
+    the individual-call fallback and were silently blanked. Compared as strings
+    because mid arrives as an int from the device list and as a str in some
+    responses.
+    """
+    answered = {str(mid) for mid in status_by_mid}
+    return [hub for hub in hubs if str(hub.get("mid")) not in answered]
+
+
 def _home_names_on_fetch_failure(cached: dict[int, str] | None) -> dict[int, str]:
     """Choose the hid -> homeName map to use when list_homes failed this poll.
 
@@ -224,6 +238,34 @@ class HomGarCoordinator(DataUpdateCoordinator):
             )
         except Exception as err:  # noqa: BLE001 - telemetry must never break the poll
             _LOGGER.debug("Telemetry scheduling failed (ignored): %s", err)
+
+    async def _async_fetch_hub_status(self, mid, status_by_mid: dict) -> None:
+        """Fetch one hub's status individually, into ``status_by_mid``.
+
+        Never raises: callers use this to fill gaps in a poll, and one
+        unreachable hub must not abort the poll for every other hub.
+        """
+        try:
+            status_by_mid[mid] = await self._client.get_device_status(mid)
+            self._status_miss_count.pop(mid, None)  # fresh reading clears the staleness cap
+            _LOGGER.debug("Fetched status for mid=%s using individual call", mid)
+        except Exception as individual_e:  # noqa: BLE001
+            # Transient upstream failure: keep the hub's last-good status instead
+            # of blanking its entities for a cycle, but only up to
+            # _MAX_STALE_STATUS_POLLS so a sustained outage still surfaces.
+            # See issue #82.
+            misses = self._status_miss_count.get(mid, 0) + 1
+            self._status_miss_count[mid] = misses
+            prev = (self.data or {}).get("status", {}).get(mid)
+            retained = _status_on_fetch_failure(prev, misses, _MAX_STALE_STATUS_POLLS)
+            if retained.get("subDeviceStatus"):
+                _LOGGER.warning(
+                    "Failed to get status for mid=%s (miss %d/%d), retaining last-good reading: %s",
+                    mid, misses, _MAX_STALE_STATUS_POLLS, individual_e,
+                )
+            else:
+                _LOGGER.error("Failed to get status for mid=%s: %s", mid, individual_e)
+            status_by_mid[mid] = retained
 
     async def _async_update_data(self):
         """Fetch and decode data from HomGar/RainPoint."""
@@ -326,35 +368,23 @@ class HomGarCoordinator(DataUpdateCoordinator):
                         status_by_mid[mid] = {"subDeviceStatus": status_array}
                         self._status_miss_count.pop(mid, None)  # fresh reading clears the staleness cap
                         _LOGGER.debug("Fetched status for mid=%s using multipleDeviceStatus", mid)
-                        
+
+                    # A batch answer that covers only some of the requested hubs
+                    # still counts as success, so the ones it skipped never
+                    # reached the fallback below and were blanked for the cycle.
+                    for hub in _hubs_missing_status(hubs, status_by_mid):
+                        _LOGGER.debug(
+                            "multipleDeviceStatus omitted mid=%s, fetching it individually",
+                            hub["mid"],
+                        )
+                        await self._async_fetch_hub_status(hub["mid"], status_by_mid)
+
                 except Exception as e:
                     _LOGGER.warning("multipleDeviceStatus failed, falling back to individual calls: %s", e)
-                    
+
                     # Fall back to individual device status calls
                     for hub in hubs:
-                        mid = hub["mid"]
-                        try:
-                            status = await self._client.get_device_status(mid)
-                            status_by_mid[mid] = status
-                            self._status_miss_count.pop(mid, None)  # fresh reading clears the staleness cap
-                            _LOGGER.debug("Fetched status for mid=%s using individual call", mid)
-                        except Exception as individual_e:
-                            # Transient upstream failure: keep the hub's last-good
-                            # status instead of blanking its entities for a cycle,
-                            # but only up to _MAX_STALE_STATUS_POLLS so a sustained
-                            # outage still surfaces. See issue #82.
-                            misses = self._status_miss_count.get(mid, 0) + 1
-                            self._status_miss_count[mid] = misses
-                            prev = (self.data or {}).get("status", {}).get(mid)
-                            retained = _status_on_fetch_failure(prev, misses, _MAX_STALE_STATUS_POLLS)
-                            if retained.get("subDeviceStatus"):
-                                _LOGGER.warning(
-                                    "Failed to get status for mid=%s (miss %d/%d), retaining last-good reading: %s",
-                                    mid, misses, _MAX_STALE_STATUS_POLLS, individual_e,
-                                )
-                            else:
-                                _LOGGER.error("Failed to get status for mid=%s: %s", mid, individual_e)
-                            status_by_mid[mid] = retained
+                        await self._async_fetch_hub_status(hub["mid"], status_by_mid)
 
             for hub in hubs:
                 mid = hub["mid"]
