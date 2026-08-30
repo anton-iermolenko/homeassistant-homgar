@@ -2,6 +2,7 @@ import logging
 import time
 import asyncio
 from datetime import datetime, timedelta
+from functools import partial
 
 from aiohttp import ClientError
 import voluptuous as vol
@@ -415,15 +416,14 @@ async def _async_renew_mqtt_subscription(hass: HomeAssistant, entry: ConfigEntry
     This avoids entities becoming 'unavailable' during renewal by:
     1. Keeping the coordinator and entities running
     2. Getting fresh MQTT credentials via subscribeStatus
-    3. Disconnecting old MQTT client
-    4. Creating and connecting new MQTT client with fresh credentials
-    5. Updating hass.data with new client
+    3. Retiring the live MQTT session and re-establishing it under those
+       credentials, on the same client object
+    4. Rearming the next renewal before the new credentials expire
     """
     entry_data = hass.data[DOMAIN].get(entry.entry_id, {})
     client = entry_data.get("client")
     coordinator = entry_data.get("coordinator")
-    old_mqtt_client = entry_data.get("mqtt_client")
-    
+
     if not client or not coordinator:
         _LOGGER.error("HomGar [%s]: Cannot renew MQTT - missing client or coordinator", entry.title)
         return False
@@ -463,53 +463,60 @@ async def _async_renew_mqtt_subscription(hass: HomeAssistant, entry: ConfigEntry
         device_name = sub_creds["deviceName"]
         device_secret = sub_creds["deviceSecret"]
         
-        # Create new MQTT client with fresh credentials
         def on_mqtt_message(data: dict):
             """Handle MQTT message safely from paho's background thread."""
             hass.loop.call_soon_threadsafe(
                 lambda: hass.async_create_task(coordinator.handle_mqtt_update(data))
             )
-        
-        new_mqtt_client = HomGarMQTTClient(
-            product_key=product_key,
-            device_name=device_name,
-            device_secret=device_secret,
-            mqtt_host=mqtt_host,
-            on_message_callback=on_mqtt_message,
-            mqtt_port=mqtt_port,
-            entry_title=entry.title,
-        )
-        
-        # Tear the old client down *before* the replacement dials in. HomGar
-        # issues one observer identity per app session — subscribeStatus derives
-        # deviceName from userInfo — and the broker allows a single connection
-        # per identity, evicting the incumbent when a second one arrives.
-        # Overlapping the two therefore starts a war rather than a handover: the
-        # evicted client's reconnect loop dials straight back in, evicting the
-        # replacement, which reconnects and evicts it again, indefinitely.
-        #
-        # Going first costs almost nothing. Credentials live ~355s and the
-        # renewal is armed for expire-60s, so the outgoing session has about a
-        # minute of validity left at this point, against a 30s first backoff
-        # step if the replacement fails to connect.
-        if old_mqtt_client:
-            _LOGGER.info("HomGar [%s]: MQTT renewal - disconnecting old client", entry.title)
-            await hass.async_add_executor_job(old_mqtt_client.disconnect)
 
-        _LOGGER.info("HomGar [%s]: MQTT renewal - connecting new client", entry.title)
-        connected = await hass.async_add_executor_job(new_mqtt_client.connect)
+        # Renew in place rather than building a client per cycle. HomGar issues
+        # one observer identity per app session — subscribeStatus derives
+        # deviceName from userInfo — and the broker allows a single connection
+        # per identity, evicting the incumbent when a second one arrives. Two
+        # client objects therefore cannot coexist: whichever is evicted
+        # reconnects and evicts the other, indefinitely. reconfigure() retires
+        # the live session before adopting the renewed credentials, so the
+        # overlap cannot happen by construction.
+        mqtt_client = entry_data.get("mqtt_client")
+        if mqtt_client is None:
+            # Setup fell back to polling, or MQTT init failed there.
+            _LOGGER.info("HomGar [%s]: MQTT renewal - no client yet, creating one", entry.title)
+            mqtt_client = HomGarMQTTClient(
+                product_key=product_key,
+                device_name=device_name,
+                device_secret=device_secret,
+                mqtt_host=mqtt_host,
+                on_message_callback=on_mqtt_message,
+                mqtt_port=mqtt_port,
+                entry_title=entry.title,
+            )
+            entry_data["mqtt_client"] = mqtt_client
+            connected = await hass.async_add_executor_job(mqtt_client.connect)
+        else:
+            connected = await hass.async_add_executor_job(
+                partial(
+                    mqtt_client.reconfigure,
+                    product_key,
+                    device_name,
+                    device_secret,
+                    mqtt_host,
+                    mqtt_port,
+                )
+            )
+
         if not connected:
-            _LOGGER.error("HomGar [%s]: MQTT renewal - failed to connect new client", entry.title)
-            # Do not leave a half-open client running its own reconnect loop.
-            await hass.async_add_executor_job(new_mqtt_client.disconnect)
-            _schedule_mqtt_renewal_retry(hass, entry, entry_data, "new client failed to connect")
+            _LOGGER.error(
+                "HomGar [%s]: MQTT renewal - failed to connect with renewed credentials", entry.title
+            )
+            # Do not leave a half-open client running its own reconnect loop;
+            # the backoff retry below owns the next attempt.
+            await hass.async_add_executor_job(mqtt_client.disconnect)
+            _schedule_mqtt_renewal_retry(hass, entry, entry_data, "renewed credentials failed to connect")
             return False
 
-        # Update hass.data with new client
-        entry_data["mqtt_client"] = new_mqtt_client
         entry_data["_mqtt_renewal_retry_count"] = 0
-        _LOGGER.info("HomGar [%s]: MQTT renewal - successfully switched to new client", entry.title)
-        
+        _LOGGER.info("HomGar [%s]: MQTT renewal - session re-established with renewed credentials", entry.title)
+
         # Schedule next renewal
         expire_ms = sub_creds.get("expire")
         if expire_ms:

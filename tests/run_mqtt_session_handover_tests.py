@@ -183,6 +183,14 @@ class _RecordingMQTTClient:
         _RecordingMQTTClient.events.append(("disconnect", self.device_secret))
         self.connected = False
 
+    def reconfigure(self, product_key, device_name, device_secret, mqtt_host, mqtt_port=1883):
+        # Mirrors the real method: retire the live session, adopt the renewed
+        # identity, then dial. Never both at once.
+        self.disconnect()
+        self.device_secret = device_secret
+        self.device_name = device_name
+        return self.connect()
+
 
 class _FakeApiClient:
     def __init__(self):
@@ -278,9 +286,14 @@ def _test_old_client_is_retired_before_the_replacement_connects():
         f"overlaps={_RecordingMQTTClient.overlaps!r}",
     )
     check(
-        "the entry ends up holding the renewed client",
+        "the entry ends up holding the renewed credentials",
         entry_data["mqtt_client"].device_secret == "new",
         f"got {entry_data['mqtt_client'].device_secret!r}",
+    )
+    check(
+        "the renewal reuses the existing client rather than building another",
+        len(_RecordingMQTTClient.instances) == 1,
+        f"instances={len(_RecordingMQTTClient.instances)}",
     )
     check(
         "the retry counter is cleared on success",
@@ -384,8 +397,8 @@ def _test_wg03_topology_yields_one_subscription_and_one_client():
         f"got {api.subscribe_calls[0][0]!r}",
     )
     check(
-        "exactly one replacement client is built for the whole entry",
-        len([i for i in _RecordingMQTTClient.instances if i.device_secret == "new"]) == 1,
+        "the whole entry is served by a single client, before and after renewal",
+        len(_RecordingMQTTClient.instances) == 1,
         f"instances={len(_RecordingMQTTClient.instances)}",
     )
 

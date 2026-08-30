@@ -144,6 +144,7 @@ class HomGarMQTTClient:
         self._messages_received = 0
         self._messages_sent = 0
         self._connection_attempts = 0
+        self._renewals = 0
         self._last_connect_time = None
         self._last_message_time = None
         
@@ -236,6 +237,54 @@ class HomGarMQTTClient:
         self._shutdown_requested = True
         self._begin_session()
         self._stop_client()
+
+    def reconfigure(
+        self,
+        product_key: str,
+        device_name: str,
+        device_secret: str,
+        mqtt_host: str,
+        mqtt_port: int = 1883,
+    ) -> bool:
+        """Re-establish this session under freshly issued credentials.
+
+        Renewal used to build a whole new HomGarMQTTClient every cycle, which is
+        what made an overlap possible at all: two objects, each with its own
+        reconnect loop, competing for the one connection the broker allows per
+        observer identity — and subscribeStatus reissues the same identity.
+
+        Instance churn also reset per-instance state every few minutes. The log
+        rate limiter never reached its threshold, so a burst of drops was logged
+        in full on every cycle, and the MQTT diagnostics surfaced on the hub
+        device (messages_received, connection_attempts, uptime) went back to
+        zero each renewal — they measured the last few minutes, not the account.
+
+        Reusing the instance makes the overlap structurally impossible and
+        leaves those counters meaningful.
+        """
+        _LOGGER.info(
+            "HomGar MQTT%s re-subscribing with renewed credentials (host=%s:%d)",
+            self._label(),
+            mqtt_host,
+            mqtt_port,
+        )
+        # Retire the current session before adopting the new identity, never
+        # alongside it.
+        self._shutdown_requested = True
+        self._begin_session()
+        self._stop_client()
+
+        self._product_key = product_key
+        self._device_name = device_name
+        self._device_secret = device_secret
+        self._mqtt_host = mqtt_host
+        self._mqtt_port = mqtt_port
+        self._topics = [
+            t.format(product_key=product_key, device_name=device_name)
+            for t in TOPICS_TEMPLATE
+        ]
+        self._renewals += 1
+        return self.connect()
 
     def _build_client(self):
         """Build MQTT client instance with fresh timestamp credentials."""
@@ -502,6 +551,7 @@ class HomGarMQTTClient:
         return {
             "connected": self._connected,
             "connection_attempts": self._connection_attempts,
+            "renewals": self._renewals,
             "messages_received": self._messages_received,
             "messages_sent": self._messages_sent,
             "last_connect_time": self._last_connect_time,

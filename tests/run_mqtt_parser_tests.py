@@ -63,6 +63,9 @@ def collect_mqtt_callbacks(param: str) -> list[dict]:
     client._messages_received = 0
     client._last_message_time = None
     client._on_message_callback = callbacks.append
+    # _on_message ignores events from clients it has retired, so the harness has
+    # to look like the live one. Both are None here: no connection is opened.
+    client._client = None
     payload = json.dumps({"params": {"param": param}}).encode()
     msg = SimpleNamespace(topic="test/topic", payload=payload)
     client._on_message(None, None, msg)

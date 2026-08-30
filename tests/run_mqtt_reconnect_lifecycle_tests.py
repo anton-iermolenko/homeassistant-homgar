@@ -58,6 +58,7 @@ class _FakePahoClient:
     """Minimal paho stand-in that records whether its network loop is running."""
 
     created: list["_FakePahoClient"] = []
+    overlaps: list[int] = []
     connect_succeeds = False
 
     def __init__(self, client_id=None, protocol=None):
@@ -73,6 +74,7 @@ class _FakePahoClient:
     @classmethod
     def reset(cls, connect_succeeds: bool = False) -> None:
         cls.created = []
+        cls.overlaps = []
         cls.connect_succeeds = connect_succeeds
 
     def username_pw_set(self, username, password):
@@ -80,6 +82,11 @@ class _FakePahoClient:
 
     def connect(self, host, port, keepalive):
         self.host, self.port = host, port
+        # Dialling while a sibling loop is still running is the condition the
+        # broker punishes: it evicts whichever connection it considers stale.
+        siblings = [c for c in _FakePahoClient.created if c is not self and c.loop_running]
+        if siblings:
+            _FakePahoClient.overlaps.append(len(siblings))
         if _FakePahoClient.connect_succeeds and self.on_connect:
             self.on_connect(self, None, {}, 0)
 
@@ -304,6 +311,63 @@ def _test_disconnect_leaves_nothing_running():
     )
 
 
+def _test_reconfigure_swaps_identity_without_overlapping():
+    client = _build_client(connect_succeeds=True)
+    client.connect()
+    client._messages_received = 17
+    client._messages_sent = 4
+
+    ok = client.reconfigure("pk2", "observer-2", "secret-2", "broker2.example.com", 8883)
+    diagnostics = client.get_diagnostics()
+
+    check("reconfigure re-establishes the session", ok is True)
+    check(
+        "the previous session is retired before the renewed one dials",
+        _FakePahoClient.overlaps == [],
+        f"overlaps={_FakePahoClient.overlaps!r}",
+    )
+    check(
+        "exactly one paho loop is live afterwards",
+        len([c for c in _FakePahoClient.created if c.loop_running]) == 1,
+    )
+    check(
+        "topics follow the renewed identity",
+        all("observer-2" in t and "pk2" in t for t in client._topics),
+        f"topics={client._topics!r}",
+    )
+    check(
+        "the renewed broker address is adopted",
+        (client._mqtt_host, client._mqtt_port) == ("broker2.example.com", 8883),
+        f"got {(client._mqtt_host, client._mqtt_port)!r}",
+    )
+    check(
+        "diagnostics counters survive the renewal",
+        (diagnostics["messages_received"], diagnostics["messages_sent"]) == (17, 4),
+        f"got {(diagnostics['messages_received'], diagnostics['messages_sent'])!r}",
+    )
+    check("renewals are counted", diagnostics["renewals"] == 1, f"got {diagnostics['renewals']!r}")
+
+
+def _test_reconfigure_retires_an_in_flight_reconnect_loop():
+    """A reconnect loop running when a renewal lands must not survive it."""
+    client = _build_client()
+    stale = client._begin_session()
+
+    client.reconfigure("pk2", "observer-2", "secret-2", "broker2.example.com", 1883)
+
+    check(
+        "the loop's generation is superseded by the renewal",
+        not client._session_is_current(stale),
+    )
+    created_before = len(_FakePahoClient.created)
+    client._reconnect_loop(stale)
+    check(
+        "so it stands down instead of dialling over the renewed session",
+        len(_FakePahoClient.created) == created_before,
+        f"created {len(_FakePahoClient.created) - created_before} more",
+    )
+
+
 def main() -> int:
     print("\n🧪 MQTT reconnect lifecycle regression tests")
     _test_given_up_attempts_are_closed()
@@ -313,6 +377,8 @@ def main() -> int:
     _test_retired_clients_cannot_speak_for_the_session()
     _test_reconnect_retires_the_previous_client()
     _test_disconnect_leaves_nothing_running()
+    _test_reconfigure_swaps_identity_without_overlapping()
+    _test_reconfigure_retires_an_in_flight_reconnect_loop()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 
