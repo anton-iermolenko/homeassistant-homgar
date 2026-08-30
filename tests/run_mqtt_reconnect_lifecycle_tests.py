@@ -368,6 +368,129 @@ def _test_reconfigure_retires_an_in_flight_reconnect_loop():
     )
 
 
+class _CapturedLogs:
+    """Collects records emitted by the module under test, by level."""
+
+    def __init__(self):
+        self.records: list[tuple[int, str]] = []
+
+    def __enter__(self):
+        import logging
+
+        self._handler = logging.Handler()
+        self._handler.emit = lambda record: self.records.append(
+            (record.levelno, record.getMessage())
+        )
+        self._logger = mqtt_client._LOGGER
+        self._previous_level = self._logger.level
+        self._logger.setLevel(logging.DEBUG)
+        self._logger.addHandler(self._handler)
+        return self
+
+    def __exit__(self, *exc):
+        self._logger.removeHandler(self._handler)
+        self._logger.setLevel(self._previous_level)
+        return False
+
+    def at_or_above(self, level: int) -> list[str]:
+        return [msg for lvl, msg in self.records if lvl >= level]
+
+
+def _test_a_recovering_flap_stays_out_of_the_log():
+    """The common case: drops that the reconnect machinery absorbs in seconds."""
+    import logging
+
+    client = _build_client(connect_succeeds=True)
+    client.connect()
+    live = client._client
+    # Drive the logging policy directly; a real background reconnect would race
+    # the assertions and reset the outage state under them.
+    client._start_reconnect_thread = lambda: None
+
+    with _CapturedLogs() as logs:
+        for _ in range(20):
+            client._on_disconnect(live, None, 7)
+            client._note_session_restored()
+
+        noisy = logs.at_or_above(logging.WARNING)
+
+    check(
+        "twenty drop-and-recover cycles produce no warnings",
+        noisy == [],
+        f"got {noisy[:3]!r}",
+    )
+
+
+def _test_a_persistent_outage_is_reported_once_and_closed_out():
+    import logging
+
+    client = _build_client(connect_succeeds=True)
+    client.connect()
+    live = client._client
+    client._start_reconnect_thread = lambda: None
+
+    with _CapturedLogs() as logs:
+        client._on_disconnect(live, None, 7)
+        check(
+            "the first drop is not yet worth a warning",
+            logs.at_or_above(logging.WARNING) == [],
+            f"got {logs.at_or_above(logging.WARNING)!r}",
+        )
+
+        # Push past the threshold and keep dropping.
+        client._down_since -= mqtt_client._DOWN_WARNING_AFTER_SECONDS + 1
+        for _ in range(10):
+            client._on_disconnect(live, None, 7)
+
+        warned = logs.at_or_above(logging.WARNING)
+        check(
+            "a sustained outage warns exactly once, however many drops follow",
+            len(warned) == 1,
+            f"got {len(warned)}: {warned!r}",
+        )
+        check(
+            "the warning says how long it has been down",
+            warned and "offline for" in warned[0],
+            f"got {warned[0] if warned else None!r}",
+        )
+
+        client._note_session_restored()
+        recovered = logs.at_or_above(logging.WARNING)[1:]
+        check(
+            "recovery is reported at the same level, so the pair is legible",
+            len(recovered) == 1 and "reconnected after" in recovered[0],
+            f"got {recovered!r}",
+        )
+
+    check("the outage state is cleared on recovery", client._down_since is None)
+    check("so a later outage can warn again", client._down_warned is False)
+
+
+def _test_reconnect_attempts_do_not_each_warn():
+    import logging
+
+    client = _build_client()
+    generation = client._begin_session()
+
+    with _CapturedLogs() as logs:
+        client._reconnect_loop(generation)
+        warned = logs.at_or_above(logging.WARNING)
+
+    # The five attempts span ~12 minutes of simulated backoff, so the outage
+    # does cross the threshold — but that is one warning, plus the exhaustion
+    # notice, not one per attempt.
+    check(
+        "five failed attempts do not produce five warnings",
+        len(warned) == 2,
+        f"got {len(warned)}: {warned!r}",
+    )
+    check(
+        "the last word is that a renewal will retry, not a bare error",
+        warned and "renewal will re-establish" in warned[-1],
+        f"got {warned[-1] if warned else None!r}",
+    )
+
+
 def main() -> int:
     print("\n🧪 MQTT reconnect lifecycle regression tests")
     _test_given_up_attempts_are_closed()
@@ -379,6 +502,9 @@ def main() -> int:
     _test_disconnect_leaves_nothing_running()
     _test_reconfigure_swaps_identity_without_overlapping()
     _test_reconfigure_retires_an_in_flight_reconnect_loop()
+    _test_a_recovering_flap_stays_out_of_the_log()
+    _test_a_persistent_outage_is_reported_once_and_closed_out()
+    _test_reconnect_attempts_do_not_each_warn()
     print(f"\n{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

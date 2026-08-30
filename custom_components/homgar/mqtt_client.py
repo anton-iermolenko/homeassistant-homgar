@@ -19,6 +19,11 @@ except ImportError:
 
 _LOGGER = logging.getLogger(__name__)
 
+# How long a session must stay down before the outage is worth a WARNING. The
+# broker drops sessions routinely and the reconnect machinery absorbs almost all
+# of it; anything shorter than this is noise, not news.
+_DOWN_WARNING_AFTER_SECONDS = 300
+
 TOPICS_TEMPLATE = [
     "/sys/{product_key}/{device_name}/thing/event/property/post",
     "/sys/{product_key}/{device_name}/thing/service/property/set",
@@ -138,7 +143,10 @@ class HomGarMQTTClient:
         self._session_generation = 0
         self._shutdown_requested = False
         self._reconnect_thread = None
-        self._log_rate_state: dict[str, tuple[float, int]] = {}
+        # Outage tracking, so a flapping-but-recovering session stays silent and
+        # a genuine outage is reported once.
+        self._down_since: float | None = None
+        self._down_warned = False
         
         # MQTT diagnostics
         self._messages_received = 0
@@ -169,17 +177,51 @@ class HomGarMQTTClient:
     def _label(self) -> str:
         return f" [{self._entry_title}]" if self._entry_title else ""
 
-    def _allow_limited_log(self, key: str, window: int = 300, limit: int = 3) -> bool:
-        """Allow a small number of repeated logs per time window."""
+    def _note_session_down(self, detail: str) -> None:
+        """Record that the session is down, warning once if it stays down.
+
+        Every drop used to be logged at WARNING. Against this broker that meant
+        thousands of lines a night describing outages that resolved in seconds,
+        which buries the ones that did not. An outage is reported once, after it
+        has persisted past _DOWN_WARNING_AFTER_SECONDS, and _note_session_restored
+        closes it out at the same level so the pair is legible to someone
+        filtering at WARNING.
+        """
         now = time.time()
-        window_started, count = self._log_rate_state.get(key, (0.0, 0))
-        if now - window_started > window:
-            self._log_rate_state[key] = (now, 1)
-            return True
-        if count < limit:
-            self._log_rate_state[key] = (window_started, count + 1)
-            return True
-        return False
+        if self._down_since is None:
+            self._down_since = now
+        down_for = now - self._down_since
+
+        if not self._down_warned and down_for >= _DOWN_WARNING_AFTER_SECONDS:
+            self._down_warned = True
+            _LOGGER.warning(
+                "HomGar MQTT%s has been offline for %.0f minutes (%s); still retrying",
+                self._label(),
+                down_for / 60,
+                detail,
+            )
+        else:
+            _LOGGER.debug(
+                "HomGar MQTT%s offline for %.0fs (%s)", self._label(), down_for, detail
+            )
+
+    def _note_session_restored(self) -> None:
+        """Close out an outage, matching any warning it raised."""
+        if self._down_since is None:
+            return
+        down_for = time.time() - self._down_since
+        if self._down_warned:
+            _LOGGER.warning(
+                "HomGar MQTT%s reconnected after %.0f minutes offline",
+                self._label(),
+                down_for / 60,
+            )
+        else:
+            _LOGGER.debug(
+                "HomGar MQTT%s reconnected after %.0fs offline", self._label(), down_for
+            )
+        self._down_since = None
+        self._down_warned = False
 
     def _begin_session(self) -> int:
         """Retire every in-flight reconnect loop and return the new generation.
@@ -219,14 +261,14 @@ class HomGarMQTTClient:
         except Exception:
             _LOGGER.debug("HomGar MQTT disconnect failed", exc_info=True)
 
-    def connect(self) -> bool:
+    def connect(self, log_timeout: bool = True) -> bool:
         """Connect to MQTT broker."""
         try:
             self._begin_session()
             self._shutdown_requested = False
             self._connection_attempts += 1
             self._connect_client()
-            return self._wait_for_connection()
+            return self._wait_for_connection(log_timeout=log_timeout)
         except Exception as e:
             _LOGGER.error("HomGar MQTT%s connect error: %s", self._label(), e, exc_info=True)
             return False
@@ -284,7 +326,9 @@ class HomGarMQTTClient:
             for t in TOPICS_TEMPLATE
         ]
         self._renewals += 1
-        return self.connect()
+        # The caller reports a failed renewal in the entry's own terms; a second
+        # timeout line from here would only duplicate it.
+        return self.connect(log_timeout=False)
 
     def _build_client(self):
         """Build MQTT client instance with fresh timestamp credentials."""
@@ -343,6 +387,7 @@ class HomGarMQTTClient:
             self._last_connect_time = time.time()
             for topic in self._topics:
                 client.subscribe(topic, qos=0)
+            self._note_session_restored()
             _LOGGER.info("HomGar MQTT%s connected successfully, subscribed to %d topics", self._label(), len(self._topics))
         else:
             _LOGGER.error("HomGar MQTT%s connect failed with rc=%s", self._label(), rc)
@@ -360,18 +405,7 @@ class HomGarMQTTClient:
             _LOGGER.info("HomGar MQTT%s disconnected cleanly (shutdown requested)", self._label())
             return
         
-        if self._allow_limited_log("disconnect"):
-            _LOGGER.warning(
-                "HomGar MQTT%s disconnected unexpectedly (rc=%s) - will attempt reconnect",
-                self._label(),
-                rc,
-            )
-        else:
-            _LOGGER.debug(
-                "HomGar MQTT%s disconnected unexpectedly (rc=%s) - reconnect already pending",
-                self._label(),
-                rc,
-            )
+        self._note_session_down(f"rc={rc}")
         if rc != 0:
             self._start_reconnect_thread()
     
@@ -398,13 +432,12 @@ class HomGarMQTTClient:
                 return
 
             delay = min(30 * (2 ** (attempt - 1)), 300)
-            if self._allow_limited_log("reconnect_attempt"):
-                _LOGGER.info(
-                    "HomGar MQTT%s reconnect attempt %d in %d seconds",
-                    self._label(),
-                    attempt,
-                    delay,
-                )
+            _LOGGER.debug(
+                "HomGar MQTT%s reconnect attempt %d in %d seconds",
+                self._label(),
+                attempt,
+                delay,
+            )
             time.sleep(delay)
 
             # Re-check after the sleep. A renewal or an unload during those
@@ -426,17 +459,14 @@ class HomGarMQTTClient:
                 raise RuntimeError("MQTT reconnect timed out")
             except Exception as e:
                 self._stop_client()
-                if attempt < 5:
-                    if self._allow_limited_log("reconnect_failure"):
-                        _LOGGER.warning(
-                            "HomGar MQTT%s reconnect attempt %d failed: %s",
-                            self._label(),
-                            attempt,
-                            e,
-                        )
-                else:
-                    _LOGGER.error("HomGar MQTT%s reconnect attempt %d failed: %s", self._label(), attempt, e)
-        _LOGGER.error("HomGar MQTT%s reconnect exhausted after 5 attempts", self._label())
+                # A failed attempt is not itself news — _note_session_down
+                # decides when the outage behind it has lasted long enough to be.
+                self._note_session_down(f"reconnect attempt {attempt} failed: {e}")
+        _LOGGER.warning(
+            "HomGar MQTT%s reconnect exhausted after 5 attempts; "
+            "the next credential renewal will re-establish the session",
+            self._label(),
+        )
 
     def _on_message(self, client, userdata, msg):
         """Handle incoming MQTT message."""
