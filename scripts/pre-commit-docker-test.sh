@@ -449,6 +449,16 @@ else
     exit 1
 fi
 
+# ── Test: MQTT renewal is a handover, never an overlap ────────────────────
+echo "🧪 Running MQTT session handover tests..."
+docker cp tests/run_mqtt_session_handover_tests.py ha-test:/tmp/tests/run_mqtt_session_handover_tests.py > /dev/null
+if docker exec ha-test python3 /tmp/tests/run_mqtt_session_handover_tests.py; then
+    echo "✅ MQTT session handover tests passed"
+else
+    echo "❌ ERROR: MQTT session handover tests failed"
+    exit 1
+fi
+
 # ── Test: opt-in telemetry (v3.0.44) ──────────────────────────────────────
 for suite in run_telemetry_payload_tests run_telemetry_send_tests run_telemetry_optin_tests run_telemetry_options_flow_tests run_coordinator_telemetry_tests; do
     echo "🧪 Running ${suite}..."

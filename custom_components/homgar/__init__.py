@@ -480,22 +480,30 @@ async def _async_renew_mqtt_subscription(hass: HomeAssistant, entry: ConfigEntry
             entry_title=entry.title,
         )
         
-        # Connect the replacement *before* tearing down the old client. Doing it
-        # the other way round meant a failed connect left the entry with no MQTT
-        # client at all, so real-time updates stopped for the whole backoff window
-        # even though the old credentials were still valid.
+        # Tear the old client down *before* the replacement dials in. HomGar
+        # issues one observer identity per app session — subscribeStatus derives
+        # deviceName from userInfo — and the broker allows a single connection
+        # per identity, evicting the incumbent when a second one arrives.
+        # Overlapping the two therefore starts a war rather than a handover: the
+        # evicted client's reconnect loop dials straight back in, evicting the
+        # replacement, which reconnects and evicts it again, indefinitely.
+        #
+        # Going first costs almost nothing. Credentials live ~355s and the
+        # renewal is armed for expire-60s, so the outgoing session has about a
+        # minute of validity left at this point, against a 30s first backoff
+        # step if the replacement fails to connect.
+        if old_mqtt_client:
+            _LOGGER.info("HomGar [%s]: MQTT renewal - disconnecting old client", entry.title)
+            await hass.async_add_executor_job(old_mqtt_client.disconnect)
+
         _LOGGER.info("HomGar [%s]: MQTT renewal - connecting new client", entry.title)
         connected = await hass.async_add_executor_job(new_mqtt_client.connect)
         if not connected:
             _LOGGER.error("HomGar [%s]: MQTT renewal - failed to connect new client", entry.title)
-            # Do not leak the half-open client; the old one keeps serving updates.
+            # Do not leave a half-open client running its own reconnect loop.
             await hass.async_add_executor_job(new_mqtt_client.disconnect)
             _schedule_mqtt_renewal_retry(hass, entry, entry_data, "new client failed to connect")
             return False
-
-        if old_mqtt_client:
-            _LOGGER.info("HomGar [%s]: MQTT renewal - disconnecting old client", entry.title)
-            await hass.async_add_executor_job(old_mqtt_client.disconnect)
 
         # Update hass.data with new client
         entry_data["mqtt_client"] = new_mqtt_client
