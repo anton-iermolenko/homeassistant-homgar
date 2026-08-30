@@ -38,6 +38,16 @@ DURATION_MIN_MINUTES = 1
 DURATION_MAX_MINUTES = 720  # 12 hours
 DURATION_STEP_MINUTES = 1
 
+# Durations are mirrored into HA storage, not just RestoreEntity state. Restore
+# state is only readable by the entity that owns it and only once it has been
+# added to hass, so valve.py could not consult it when a run started before the
+# number entity had a state (fresh restart, or the entity was disabled/removed).
+# Those runs silently fell back to DEFAULT_DURATION_SECONDS.
+DURATION_STORE_VERSION = 1
+_DURATION_STORE_OBJECT_KEY = "_duration_store"
+_DURATION_STORE_DATA_KEY = "_duration_store_data"
+_DURATION_STORE_PAYLOAD_KEY = "durations"
+
 
 def _duration_unit_from_options(coordinator: HomGarCoordinator) -> str:
     """Return the configured duration number unit."""
@@ -74,6 +84,98 @@ def _clamp_duration_seconds(seconds: int, unit: str) -> int:
     return min(max(seconds, minimum), maximum)
 
 
+def _duration_storage_key(mid: int | str, addr: int | str, zone_num: int) -> str:
+    """Return the stable per-zone key used inside the duration store.
+
+    Deliberately not the entity unique_id: the store outlives entity registry
+    churn (rename, re-add, grouping option flips) and is keyed only by the
+    device coordinates valve.py already has in hand.
+    """
+    return f"{mid}_{addr}_zone{zone_num}"
+
+
+def _duration_store_name(entry_id: str) -> str:
+    """Return the storage file name for one config entry's zone durations."""
+    return f"{DOMAIN}_{entry_id}_zone_durations"
+
+
+def _get_duration_store(hass: HomeAssistant, entry_id: str):
+    """Return the cached duration Store for this entry, creating it on first use."""
+    entry_data = hass.data.setdefault(DOMAIN, {}).setdefault(entry_id, {})
+    store = entry_data.get(_DURATION_STORE_OBJECT_KEY)
+    if store is None:
+        from homeassistant.helpers.storage import Store
+
+        store = Store(hass, DURATION_STORE_VERSION, _duration_store_name(entry_id))
+        entry_data[_DURATION_STORE_OBJECT_KEY] = store
+    return store
+
+
+def _sanitize_durations(raw: object) -> dict[str, int]:
+    """Coerce a loaded store payload into validated ``key -> seconds`` pairs.
+
+    A hand-edited or partially written store file must not be able to hand
+    valve.py a duration outside the range the cloud accepts.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    durations: dict[str, int] = {}
+    for key, value in raw.items():
+        try:
+            seconds = int(value)
+        except (TypeError, ValueError):
+            continue
+        if DURATION_MIN_SECONDS <= seconds <= DURATION_MAX_SECONDS:
+            durations[str(key)] = seconds
+    return durations
+
+
+async def _async_load_durations(hass: HomeAssistant, entry_id: str) -> dict[str, int]:
+    """Load this entry's saved durations, cached on hass.data after first read.
+
+    The cache is the live dict handed to callers, so a save mutates it in place
+    and every zone entity plus valve.py sees the update without another read.
+    It is dropped with the rest of the entry data on unload.
+    """
+    entry_data = hass.data.setdefault(DOMAIN, {}).setdefault(entry_id, {})
+    cached = entry_data.get(_DURATION_STORE_DATA_KEY)
+    if cached is not None:
+        return cached
+
+    loaded = await _get_duration_store(hass, entry_id).async_load() or {}
+    durations = _sanitize_durations(loaded.get(_DURATION_STORE_PAYLOAD_KEY))
+    entry_data[_DURATION_STORE_DATA_KEY] = durations
+    return durations
+
+
+async def _async_save_duration_seconds(
+    hass: HomeAssistant, entry_id: str, key: str, seconds: int
+) -> None:
+    """Persist one zone duration, skipping the write when nothing changed."""
+    durations = await _async_load_durations(hass, entry_id)
+    if durations.get(key) == int(seconds):
+        return
+    durations[key] = int(seconds)
+    await _get_duration_store(hass, entry_id).async_save(
+        {_DURATION_STORE_PAYLOAD_KEY: durations}
+    )
+
+
+async def async_get_saved_duration_seconds(
+    hass: HomeAssistant,
+    entry_id: str,
+    mid: int | str,
+    addr: int | str,
+    zone_num: int,
+) -> int | None:
+    """Return the persisted run duration for a zone, or None if never set.
+
+    Read by valve.py when the companion number entity has no usable state.
+    """
+    durations = await _async_load_durations(hass, entry_id)
+    return durations.get(_duration_storage_key(mid, addr, zone_num))
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -107,9 +209,11 @@ async def async_setup_entry(
 class HomGarZoneDurationNumber(CoordinatorEntity, NumberEntity, RestoreEntity):
     """Configurable run duration for a single irrigation zone.
 
-    The value is restored on HA restart via RestoreEntity.  When a valve is
-    opened without an explicit duration override in the service call data,
-    valve.py reads this entity's current value and converts it to seconds.
+    The value is mirrored into HA storage on every change and restored from
+    there on startup, falling back to RestoreEntity for installs that predate
+    the store.  When a valve is opened without an explicit duration override in
+    the service call data, valve.py reads this entity's current value — or, if
+    the entity has no usable state yet, the stored value.
     """
 
     _attr_mode = NumberMode.BOX
@@ -149,6 +253,7 @@ class HomGarZoneDurationNumber(CoordinatorEntity, NumberEntity, RestoreEntity):
         sub_name = sensor_info.get("sub_name") or f"Valve Hub {addr}"
 
         self._attr_unique_id = f"rainpoint_{mid}_{addr}_zone{zone_num}_duration"
+        self._storage_key = _duration_storage_key(mid, addr, zone_num)
         self._attr_name = format_port_entity_name(
             sub_name,
             sensor_info,
@@ -162,6 +267,26 @@ class HomGarZoneDurationNumber(CoordinatorEntity, NumberEntity, RestoreEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
+        entry_id = self.coordinator._entry.entry_id
+
+        saved_seconds = await async_get_saved_duration_seconds(
+            self.hass,
+            entry_id,
+            self._sensor_info["mid"],
+            self._sensor_info["addr"],
+            self._zone_num,
+        )
+        if saved_seconds is not None:
+            self._current_seconds = _clamp_duration_seconds(
+                saved_seconds,
+                self._duration_unit,
+            )
+            _LOGGER.debug(
+                "Loaded stored duration for %s: %ss",
+                self._attr_unique_id, self._current_seconds,
+            )
+            return
+
         last_state = await self.async_get_last_state()
         if last_state is not None:
             try:
@@ -181,6 +306,12 @@ class HomGarZoneDurationNumber(CoordinatorEntity, NumberEntity, RestoreEntity):
                         "Restored duration for %s: %ss",
                         self._attr_unique_id, self._current_seconds,
                     )
+                # Seed the store from restore state so the first valve run after
+                # upgrading already has a duration to read, without waiting for
+                # the user to touch the number entity.
+                await _async_save_duration_seconds(
+                    self.hass, entry_id, self._storage_key, self._current_seconds,
+                )
             except (ValueError, TypeError):
                 pass
 
@@ -191,6 +322,12 @@ class HomGarZoneDurationNumber(CoordinatorEntity, NumberEntity, RestoreEntity):
     async def async_set_native_value(self, value: float) -> None:
         seconds = _duration_seconds_from_native(float(value), self._duration_unit)
         self._current_seconds = _clamp_duration_seconds(seconds, self._duration_unit)
+        await _async_save_duration_seconds(
+            self.hass,
+            self.coordinator._entry.entry_id,
+            self._storage_key,
+            self._current_seconds,
+        )
         self.async_write_ha_state()
 
     @property

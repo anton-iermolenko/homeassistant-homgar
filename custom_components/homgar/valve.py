@@ -8,8 +8,9 @@ from homeassistant.components.valve import (
     ValveEntityFeature,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
@@ -25,11 +26,17 @@ from .const import (
 )
 from .coordinator import HomGarCoordinator
 from .decoder import get_valve_ports, uses_ble_valve_control
+from .number import async_get_saved_duration_seconds
 
 _LOGGER = logging.getLogger(__name__)
 
 # Default run duration used when HA opens a valve without a duration entity.
 DEFAULT_DURATION_SECONDS = 600  # 10 minutes
+
+# Slack added to a requested run before checking whether the device reported the
+# stop. RainPoint does not always publish the end of a run promptly, so without
+# this the zone can sit "open" in HA until the next scheduled poll.
+COMPLETION_REFRESH_GRACE_SECONDS = 5
 
 
 async def async_setup_entry(
@@ -81,6 +88,8 @@ class HomGarValveEntity(CoordinatorEntity, ValveEntity):
         self._sensor_key = sensor_key
         self._sensor_info = sensor_info
         self._zone_num = zone_num
+        self._completion_unsub: CALLBACK_TYPE | None = None
+        self._completion_generation = 0
 
         hid = sensor_info["hid"]
         mid = sensor_info["mid"]
@@ -99,6 +108,11 @@ class HomGarValveEntity(CoordinatorEntity, ValveEntity):
             "Valve" if grouped else None,
             use_device_prefix=grouped,
         )
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Drop any pending completion check so it cannot fire after unload."""
+        self._cancel_completion_check()
+        await super().async_will_remove_from_hass()
 
     # ------------------------------------------------------------------
     # Coordinator data helpers
@@ -211,11 +225,60 @@ class HomGarValveEntity(CoordinatorEntity, ValveEntity):
     # Control
     # ------------------------------------------------------------------
 
-    def _get_configured_duration_seconds(self) -> int:
-        """Look up the companion duration number entity and convert its value to seconds.
+    def _cancel_completion_check(self) -> None:
+        """Cancel a pending completion check and invalidate the one in flight."""
+        self._completion_generation += 1
+        if self._completion_unsub is not None:
+            self._completion_unsub()
+            self._completion_unsub = None
 
-        Falls back to DEFAULT_DURATION_SECONDS
-        if the entity is not yet available.
+    def _schedule_completion_check(self, duration: int) -> None:
+        """Refresh once shortly after a HA-started run should have finished.
+
+        Only a refresh: the device remains the authority on its own state, so a
+        zone that genuinely kept running is not masked as closed. Each call
+        supersedes the previous one, so re-opening a zone mid-run does not leave
+        the earlier (now wrong) check armed.
+        """
+        self._cancel_completion_check()
+        generation = self._completion_generation
+        delay = max(1, int(duration)) + COMPLETION_REFRESH_GRACE_SECONDS
+
+        def _run_check(_now) -> None:
+            self._completion_unsub = None
+            self.hass.async_create_task(
+                self._async_handle_completion_check(generation)
+            )
+
+        self._completion_unsub = async_call_later(self.hass, delay, _run_check)
+
+    async def _async_handle_completion_check(self, generation: int) -> None:
+        if generation != self._completion_generation:
+            return
+        try:
+            await self.coordinator.async_request_refresh()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug(
+                "Completion refresh failed for key=%s zone=%s: %s",
+                self._sensor_key, self._zone_num, exc,
+            )
+            return
+
+        if generation != self._completion_generation:
+            return
+        port = self._port_data
+        if port and port.get("is_watering") is True:
+            _LOGGER.debug(
+                "Valve still reports open after its requested duration: key=%s zone=%s",
+                self._sensor_key, self._zone_num,
+            )
+
+    async def _get_configured_duration_seconds(self) -> int:
+        """Resolve the run duration for a valve opened without an explicit one.
+
+        Prefers the companion duration number entity's live state, then the
+        persisted value from number.py's store (the entity may not exist yet, be
+        disabled, or still be Unknown right after a restart), then the default.
 
         Uses the entity registry to resolve unique_id -> entity_id so the lookup
         is not sensitive to HA auto-generated entity_id naming."""
@@ -223,6 +286,10 @@ class HomGarValveEntity(CoordinatorEntity, ValveEntity):
         mid = self._sensor_info["mid"]
         addr = self._sensor_info["addr"]
         unique_id = f"rainpoint_{mid}_{addr}_zone{self._zone_num}_duration"
+        duration_unit = self.coordinator._entry.options.get(
+            CONF_VALVE_DURATION_UNIT,
+            DEFAULT_VALVE_DURATION_UNIT,
+        )
         registry = er.async_get(self.hass)
         entity_id = registry.async_get_entity_id("number", "homgar", unique_id)
         if entity_id:
@@ -230,17 +297,32 @@ class HomGarValveEntity(CoordinatorEntity, ValveEntity):
             if state is not None:
                 try:
                     value = float(state.state)
-                    duration_unit = self.coordinator._entry.options.get(
-                        CONF_VALVE_DURATION_UNIT,
-                        DEFAULT_VALVE_DURATION_UNIT,
-                    )
                     if duration_unit == VALVE_DURATION_UNIT_SECONDS:
                         return max(1, int(value))
                     return max(1, int(value * 60))
                 except (ValueError, TypeError):
                     pass
+
+        try:
+            saved_seconds = await async_get_saved_duration_seconds(
+                self.hass,
+                self.coordinator._entry.entry_id,
+                mid,
+                addr,
+                self._zone_num,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Could not read stored duration for %s: %s", unique_id, exc)
+            saved_seconds = None
+        if saved_seconds is not None:
+            _LOGGER.debug(
+                "Duration entity for unique_id=%s unusable, using stored %ss",
+                unique_id, saved_seconds,
+            )
+            return max(1, int(saved_seconds))
+
         _LOGGER.debug(
-            "Duration entity for unique_id=%s not found, falling back to default %ss",
+            "No duration entity or stored value for unique_id=%s, falling back to default %ss",
             unique_id, DEFAULT_DURATION_SECONDS,
         )
         return DEFAULT_DURATION_SECONDS
@@ -307,7 +389,7 @@ class HomGarValveEntity(CoordinatorEntity, ValveEntity):
         if "duration" in kwargs:
             duration = int(kwargs["duration"])
         else:
-            duration = self._get_configured_duration_seconds()
+            duration = await self._get_configured_duration_seconds()
         mid = self._sensor_info["mid"]
         addr = self._sensor_info["addr"]
         
@@ -352,9 +434,11 @@ class HomGarValveEntity(CoordinatorEntity, ValveEntity):
         
         # OPTIMISTIC LOCAL UPDATE to prevent UI desync
         self._apply_optimistic_port_update(True, duration)
+        self._schedule_completion_check(duration)
         return
 
     async def async_close_valve(self, **kwargs: Any) -> None:
+        self._cancel_completion_check()
         mid = self._sensor_info["mid"]
         addr = self._sensor_info["addr"]
         

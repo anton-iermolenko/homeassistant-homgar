@@ -280,6 +280,16 @@ else
     exit 1
 fi
 
+# ── Test: zone duration persistence (HA storage, not just restore state) ──
+echo "🧪 Running duration persistence tests..."
+docker cp tests/run_duration_persistence_tests.py ha-test:/tmp/tests/run_duration_persistence_tests.py > /dev/null
+if docker exec ha-test python3 /tmp/tests/run_duration_persistence_tests.py; then
+    echo "✅ Duration persistence tests passed"
+else
+    echo "❌ ERROR: Duration persistence tests failed"
+    exit 1
+fi
+
 # ── Test: BLE/DP valve control regressions ─────────────────────────────────
 echo "🧪 Running BLE/DP valve control regression tests..."
 docker cp tests/run_ble_valve_model_tests.py ha-test:/tmp/tests/run_ble_valve_model_tests.py > /dev/null
